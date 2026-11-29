@@ -316,6 +316,7 @@ struct Device
     CounterPage* counter_pages = nullptr;
     uint32 counter_page_count = 0;
     uint32 timestamp_query_count = 0;
+    PresentMode present_mode = PresentMode::fifo;
     bool shader_validation = false;
 };
 
@@ -603,6 +604,7 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
             [device->queues[0].queue addResidencySet:device->layer.residencySet];
             device->layer.framebufferOnly = YES;
 #if TARGET_OS_OSX
+            device->layer.displaySyncEnabled = (desc.swapchain_present_mode == PresentMode::fifo) ? YES : NO;
             if (desc.steam_overlay_compatibility)
             {
                 device->layer.framebufferOnly = NO;
@@ -614,7 +616,15 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
                     return {.error = Error::driver_error};
                 }
             }
+#else
+            if (desc.swapchain_present_mode != PresentMode::fifo)
+            {
+                report_error("unsupported swapchain present mode", nil);
+                destroy_device(device);
+                return {.error = Error::unsupported};
+            }
 #endif
+            device->present_mode = desc.swapchain_present_mode;
         }
         return {.device = device};
     }
@@ -691,6 +701,26 @@ Error set_swapchain_format(Device* device, Format format, ColorSpace color_space
             return Error::unsupported;
         device->layer.pixelFormat = pixel_format(format);
         return Error::none;
+    }
+}
+
+Error set_swapchain_present_mode(Device* device, PresentMode mode) noexcept
+{
+    assert(device && !device->drawable && !device->acquired);
+    @autoreleasepool
+    {
+        if (!device->layer)
+            return Error::unsupported;
+#if TARGET_OS_OSX
+        device->layer.displaySyncEnabled = (mode == PresentMode::fifo) ? YES : NO;
+        device->present_mode = mode;
+        return Error::none;
+#else
+        if (mode != PresentMode::fifo)
+            return Error::unsupported;
+        device->present_mode = mode;
+        return Error::none;
+#endif
     }
 }
 

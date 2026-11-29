@@ -45,9 +45,9 @@ constexpr uint32 max_queue_families = 64;
 constexpr uint32 queue_type_count = 3; // General, compute-only, copy-only.
 constexpr uint32 max_color_attachments = 8;
 constexpr uint32 max_swapchain_images = 8;
-constexpr VkPresentModeKHR swapchain_present_mode = VK_PRESENT_MODE_FIFO_KHR;
 constexpr uint32 gpu_allocation_alignment = 16;
 constexpr uint32 max_surface_formats = 64;
+constexpr uint32 max_surface_present_modes = 16;
 constexpr uint32 format_count = static_cast<uint32>(Format::undefined);
 
 enum class DescriptorHeapType : uint8
@@ -314,6 +314,18 @@ VkImageType to_vk(TextureType type) noexcept
     case TextureType::cube_array: return VK_IMAGE_TYPE_2D;
     }
     return VK_IMAGE_TYPE_MAX_ENUM;
+}
+
+VkPresentModeKHR to_vk(PresentMode mode) noexcept
+{
+    switch (mode)
+    {
+    case PresentMode::fifo: return VK_PRESENT_MODE_FIFO_KHR;
+    case PresentMode::mailbox: return VK_PRESENT_MODE_MAILBOX_KHR;
+    case PresentMode::immediate: return VK_PRESENT_MODE_IMMEDIATE_KHR;
+    }
+    assert(false && "invalid PresentMode");
+    return VK_PRESENT_MODE_FIFO_KHR;
 }
 
 VkImageViewType to_vk_view(TextureType type) noexcept
@@ -1363,6 +1375,7 @@ struct Swapchain
     uint32 height = 0;
     Format format = Format::bgra8_srgb;
     VkColorSpaceKHR color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    PresentMode present_mode = PresentMode::fifo;
     VkSurfaceTransformFlagBitsKHR transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     VkCompositeAlphaFlagBitsKHR composite_alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     detail::PresentContext* present_context = nullptr;
@@ -2128,6 +2141,7 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
         state->swapchain->format = desc.swapchain_format;
         state->swapchain->color_space = desc.swapchain_color_space == ColorSpace::extended_srgb_linear
             ? VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT : VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+        state->swapchain->present_mode = desc.swapchain_present_mode;
         error = recreate_swapchain(*state->swapchain);
         if (error != Error::none)
             return fail_device_creation(state, error);
@@ -2338,9 +2352,37 @@ Error recreate_swapchain(Swapchain& swapchain) noexcept
 {
     Device& device = *swapchain.state;
     assert(!swapchain.acquired && !device.acquired_swapchain);
+
+    const VkPresentModeKHR requested_present_mode = to_vk(swapchain.present_mode);
+    VkPresentModeKHR present_modes[max_surface_present_modes]{};
+    uint32 present_mode_count = 0;
+    Error error = error_from_vk(vkGetPhysicalDeviceSurfacePresentModesKHR(device.physical_device, device.surface, &present_mode_count, nullptr),
+        "vkGetPhysicalDeviceSurfacePresentModesKHR");
+    if (error != Error::none)
+        return error;
+    if (present_mode_count == 0)
+        return Error::unsupported;
+    if (present_mode_count > max_surface_present_modes)
+        present_mode_count = max_surface_present_modes;
+    const VkResult present_modes_result = vkGetPhysicalDeviceSurfacePresentModesKHR(device.physical_device, device.surface, &present_mode_count, present_modes);
+    if (present_modes_result != VK_SUCCESS && present_modes_result != VK_INCOMPLETE)
+        return error_from_vk(present_modes_result, "vkGetPhysicalDeviceSurfacePresentModesKHR");
+
+    bool present_mode_supported = false;
+    for (uint32 index = 0; index < present_mode_count; ++index)
+    {
+        if (present_modes[index] == requested_present_mode)
+        {
+            present_mode_supported = true;
+            break;
+        }
+    }
+    if (!present_mode_supported)
+        return Error::unsupported;
+
     const VkSurfacePresentModeKHR present_mode_info{
         .sType = VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_KHR,
-        .presentMode = swapchain_present_mode,
+        .presentMode = requested_present_mode,
     };
     const VkPhysicalDeviceSurfaceInfo2KHR surface_info{
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR,
@@ -2350,7 +2392,7 @@ Error recreate_swapchain(Swapchain& swapchain) noexcept
     VkSurfaceCapabilities2KHR capabilities_info{
         .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR,
     };
-    Error error = error_from_vk(vkGetPhysicalDeviceSurfaceCapabilities2KHR(device.physical_device, &surface_info, &capabilities_info),
+    error = error_from_vk(vkGetPhysicalDeviceSurfaceCapabilities2KHR(device.physical_device, &surface_info, &capabilities_info),
         "vkGetPhysicalDeviceSurfaceCapabilities2KHR");
     if (error != Error::none)
         return error;
@@ -2415,7 +2457,7 @@ Error recreate_swapchain(Swapchain& swapchain) noexcept
     const VkSwapchainPresentModesCreateInfoKHR present_modes_info{
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_KHR,
         .presentModeCount = 1,
-        .pPresentModes = &swapchain_present_mode,
+        .pPresentModes = &requested_present_mode,
     };
     const VkSwapchainCreateInfoKHR create_info{
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
@@ -2432,7 +2474,7 @@ Error recreate_swapchain(Swapchain& swapchain) noexcept
         .pQueueFamilyIndices = device.queue_families,
         .preTransform = capabilities.currentTransform,
         .compositeAlpha = composite_alpha,
-        .presentMode = swapchain_present_mode,
+        .presentMode = requested_present_mode,
         .clipped = VK_TRUE,
         .oldSwapchain = old_handle,
     };
@@ -2533,6 +2575,29 @@ Error set_swapchain_format(Device* device, Format format, ColorSpace color_space
     {
         swapchain.format = old_format;
         swapchain.color_space = old_color_space;
+        // vkCreateSwapchainKHR retires oldSwapchain even when creation fails.
+        if (!swapchain.handle)
+            require_error(recreate_swapchain(swapchain), "Swapchain recreation");
+    }
+    return error;
+}
+
+Error set_swapchain_present_mode(Device* device, PresentMode mode) noexcept
+{
+    assert(device && !device->acquired_swapchain);
+    if (!device->swapchain)
+        return Error::unsupported;
+
+    Swapchain& swapchain = *device->swapchain;
+    if (swapchain.present_mode == mode)
+        return Error::none;
+
+    const PresentMode old_mode = swapchain.present_mode;
+    swapchain.present_mode = mode;
+    const Error error = recreate_swapchain(swapchain);
+    if (error != Error::none)
+    {
+        swapchain.present_mode = old_mode;
         // vkCreateSwapchainKHR retires oldSwapchain even when creation fails.
         if (!swapchain.handle)
             require_error(recreate_swapchain(swapchain), "Swapchain recreation");
